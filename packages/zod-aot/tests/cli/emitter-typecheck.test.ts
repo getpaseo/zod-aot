@@ -95,16 +95,20 @@ function typecheck(dir: string, files: string[]): string {
 
 describe("CLI TypeScript output under a strict tsconfig", () => {
   const cases = [
-    { source: "compile", zodCompat: true },
-    { source: "compile", zodCompat: false },
-    { source: "autoDiscover", zodCompat: true },
-    { source: "autoDiscover", zodCompat: false },
+    { source: "compile", zodCompat: true, dedupe: false, lazy: false },
+    { source: "compile", zodCompat: false, dedupe: false, lazy: false },
+    { source: "autoDiscover", zodCompat: true, dedupe: false, lazy: false },
+    { source: "autoDiscover", zodCompat: false, dedupe: false, lazy: false },
+    { source: "compile", zodCompat: true, dedupe: true, lazy: true },
+    { source: "compile", zodCompat: false, dedupe: true, lazy: true },
+    { source: "autoDiscover", zodCompat: true, dedupe: true, lazy: true },
+    { source: "autoDiscover", zodCompat: false, dedupe: true, lazy: true },
   ] as const;
 
   it.each(cases)(
-    "typechecks with real export types ($source, zodCompat: $zodCompat)",
-    async ({ source, zodCompat }) => {
-      const dir = fs.mkdtempSync(path.join(tmpRoot, `${source}-${zodCompat}-`));
+    "typechecks with real export types ($source, zodCompat: $zodCompat, dedupe: $dedupe, lazy: $lazy)",
+    async ({ source, zodCompat, dedupe, lazy }) => {
+      const dir = fs.mkdtempSync(path.join(tmpRoot, `${source}-${zodCompat}-${dedupe}-${lazy}-`));
       const sourcePath = path.join(dir, "schema.ts");
       fs.writeFileSync(sourcePath, SOURCES[source]);
       const usagePath = path.join(dir, "usage.ts");
@@ -118,6 +122,8 @@ describe("CLI TypeScript output under a strict tsconfig", () => {
       const result = await generateFile(sourcePath, path.join(dir, "schema.compiled.ts"), {
         zodCompat,
         autoDiscover: source === "autoDiscover",
+        dedupe,
+        lazy,
       });
       expect(result?.schemaCount).toBe(2);
 

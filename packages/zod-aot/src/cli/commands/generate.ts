@@ -18,6 +18,8 @@ export interface GenerateOptions {
   output: string | undefined;
   zodCompat?: boolean | undefined;
   autoDiscover?: boolean | undefined;
+  dedupe?: boolean | undefined;
+  lazy?: boolean | undefined;
 }
 
 export interface GenerateFileResult {
@@ -101,6 +103,8 @@ export async function generateFile(
     cacheBust?: boolean | undefined;
     zodCompat?: boolean | undefined;
     autoDiscover?: boolean | undefined;
+    dedupe?: boolean | undefined;
+    lazy?: boolean | undefined;
   },
 ): Promise<GenerateFileResult | null> {
   const relPath = path.relative(process.cwd(), filePath);
@@ -119,13 +123,17 @@ export async function generateFile(
     return null;
   }
 
-  const codegenResults = compileSchemas(schemas, { mode: "inline" });
+  const codegenResults = compileSchemas(schemas, {
+    mode: "inline",
+    dedupe: options?.dedupe,
+  });
 
   const outputPath = resolveOutputPath(filePath, outputFlag);
   const sourceRelPath = path.relative(path.dirname(outputPath), filePath);
   const content = generateCompiledFileContent(codegenResults, sourceRelPath, {
     zodCompat: options?.zodCompat,
     typescript: isTypeScriptOutput(outputPath),
+    lazy: options?.lazy,
   });
 
   await writeCompiledFile(outputPath, content);
@@ -155,6 +163,8 @@ export async function runGenerate(options: GenerateOptions): Promise<void> {
       result = await generateFile(filePath, options.output, {
         zodCompat: options.zodCompat,
         autoDiscover: options.autoDiscover,
+        dedupe: options.dedupe,
+        lazy: options.lazy,
       });
     } catch (err) {
       logger.error(getErrorMessage(err));

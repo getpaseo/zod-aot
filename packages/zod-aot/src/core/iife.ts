@@ -21,12 +21,29 @@ export const FIN_DECL =
   'function __fin(e,d){for(var i=0;i<e.length;i++){if(typeof __msg==="function")e[i].message=__msg(e[i]);e[i].input=undefined;}return e.length?{success:false,error:new __ZodError(e)}:{success:true,data:d};}';
 
 /**
+ * File-level issue path prefixing helper (emitted when fallback or recursiveRef
+ * schemas appear under a nested path). Recursively prefixes nested
+ * `invalid_union.errors` (when `inclusive !== false`), `invalid_key.issues`,
+ * and `invalid_element.issues` so every issue stays rooted at the top-level input.
+ */
+export const PFX_DECL =
+  'function __pfx(iss,p){if(!p.length)return iss;var r=Object.assign({},iss,{path:p.concat(iss.path)});if(r.code==="invalid_union"&&r.inclusive!==false&&r.errors){r.errors=r.errors.map(function(b){return b.map(function(x){return __pfx(x,p);});});}else if((r.code==="invalid_key"||r.code==="invalid_element")&&r.issues){r.issues=r.issues.map(function(x){return __pfx(x,p);});}return r;}';
+
+/**
  * File-level validator factory (must appear once per compiled file).
  * Wraps a safeParse function into the CompiledSchema interface.
  * schema=null produces a plain object; schema=ZodSchema uses Object.create.
  */
 export const MK_VALIDATOR_DECL =
   "function __mkv(fn,schema){var w=schema?Object.create(schema):{};w.parse=function(input){var r=fn(input);if(r.success)return r.data;throw r.error;};w.safeParse=fn;w.safeParseAsync=function(input){return Promise.resolve(fn(input));};w.parseAsync=function(input){var r=fn(input);if(r.success)return Promise.resolve(r.data);return Promise.reject(r.error);};return w;}";
+
+/**
+ * Lazy file-level validator factory (emitted when `lazy: true`).
+ * Defers executing `init()` (and any per-validator `__rf` / preamble / shared pool setup)
+ * until the first parse call, then caches the validator directly on `w.safeParse`.
+ */
+export const MK_VALIDATOR_LAZY_DECL =
+  "function __mkvLazy(init,schema){var f,w=schema?Object.create(schema):{};function g(){return f||(f=init(),w.safeParse=f);}w.parse=function(input){var r=g()(input);if(r.success)return r.data;throw r.error;};w.safeParse=function(input){return g()(input);};w.safeParseAsync=function(input){return Promise.resolve(g()(input));};w.parseAsync=function(input){var r=g()(input);if(r.success)return Promise.resolve(r.data);return Promise.reject(r.error);};return w;}";
 
 function extractFunctionName(functionDef: string): string {
   const match = /^function\s+(\w+)\s*\(/.exec(functionDef);
@@ -48,21 +65,40 @@ function extractFunctionName(functionDef: string): string {
 export function generateIIFE(
   schemaExpr: string,
   schema: CompiledSchemaInfo,
-  options?: { zodCompat?: boolean | undefined },
+  options?: {
+    zodCompat?: boolean | undefined;
+    lazy?: boolean | undefined;
+    sharedInitCall?: string | undefined;
+  },
 ): string {
   const { codegenResult, refEntries } = schema;
   const fnName = extractFunctionName(codegenResult.functionDef);
   const zodCompat = options?.zodCompat !== false;
   const schemaArg = zodCompat ? schemaExpr : "null";
+  const preambleLines = codegenResult.code
+    .split("\n")
+    .filter((l) => l.trim() !== "" && l.trim() !== "/* zod-aot */");
+
+  if (options?.lazy) {
+    return [
+      "/* @__PURE__ */ __mkvLazy(() => {",
+      ...(options.sharedInitCall ? [`${options.sharedInitCall}();`] : []),
+      ...(refEntries.length > 0
+        ? [`var __rf=[${refEntries.map((fb) => `${schemaExpr}${fb.accessPath}`).join(",")}];`]
+        : []),
+      ...preambleLines,
+      codegenResult.functionDef,
+      `return ${fnName};`,
+      `}, ${schemaArg})`,
+    ].join("\n");
+  }
 
   return [
     "/* @__PURE__ */ (() => {",
     ...(refEntries.length > 0
       ? [`var __rf=[${refEntries.map((fb) => `${schemaExpr}${fb.accessPath}`).join(",")}];`]
       : []),
-    ...codegenResult.code
-      .split("\n")
-      .filter((l) => l.trim() !== "" && l.trim() !== "/* zod-aot */"),
+    ...preambleLines,
     codegenResult.functionDef,
     `return __mkv(${fnName},${schemaArg});`,
     "})()",

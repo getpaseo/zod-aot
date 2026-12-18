@@ -25,7 +25,7 @@ function printUsage(): void {
 zod-aot v${VERSION} — Compile Zod schemas into zero-overhead validation functions
 
 Usage:
-  zod-aot generate <files...> [-o <output>] [-w] [--auto-discover]
+  zod-aot generate <files...> [-o <output>] [-w] [--auto-discover] [--dedupe] [--lazy]
   zod-aot check <files...> [--json] [--fail-under <pct>] [--no-color] [--auto-discover]
 
 Commands:
@@ -37,6 +37,8 @@ Options:
   -w, --watch                Watch for changes and regenerate
   --no-zod-compat            Minimal output without Zod compatibility (smaller bundle)
   --auto-discover            Scan all exported Zod schemas (no compile() wrapper required)
+  --dedupe                   Deduplicate shared sub-schemas and pool Set/RegExp constants
+  --lazy                     Defer validator and shared pool initialization until first use
   --json                     Output diagnosis as JSON (check only)
   --fail-under <pct>         Exit with code 1 if any schema's coverage < pct (check only)
   --no-color                 Disable colored output (check only)
@@ -75,6 +77,8 @@ function parseArgs(argv: string[]): Command {
     let watch = false;
     let zodCompat: boolean | undefined;
     let autoDiscover = false;
+    let dedupe = false;
+    let lazy = false;
 
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i] as string;
@@ -92,6 +96,10 @@ function parseArgs(argv: string[]): Command {
         zodCompat = false;
       } else if (arg === "--auto-discover") {
         autoDiscover = true;
+      } else if (arg === "--dedupe") {
+        dedupe = true;
+      } else if (arg === "--lazy") {
+        lazy = true;
       } else if (arg.startsWith("-")) {
         logger.error(`Unknown option: ${arg}`);
         process.exit(1);
@@ -113,6 +121,8 @@ function parseArgs(argv: string[]): Command {
         watch,
         zodCompat,
         autoDiscover,
+        dedupe,
+        lazy,
       },
     };
   }

@@ -4,10 +4,17 @@ import {
   FIN_DECL,
   generateIIFE,
   MK_VALIDATOR_DECL,
+  MK_VALIDATOR_LAZY_DECL,
+  PFX_DECL,
   ZOD_CONFIG_IMPORT,
   ZOD_MSG_DECLARATION,
 } from "#src/core/iife.js";
-import type { CompiledSchemaInfo } from "#src/core/pipeline.js";
+import type {
+  CompiledSchemaBatch,
+  CompiledSchemaInfo,
+  SharedBatchInfo,
+} from "#src/core/pipeline.js";
+import type { SchemaExportKind } from "#src/core/types.js";
 
 /**
  * Generate the content of a .compiled.ts file from multiple schemas.
@@ -23,6 +30,12 @@ export interface EmitterOptions {
    * for .js/.mjs/.cjs output, which runtimes would fail to parse otherwise.
    */
   typescript?: boolean | undefined;
+  /**
+   * When true, defer per-validator setup (`__rf`, preambles, shared `Set`/`RegExp`
+   * pools, and shared `__srf` refs) until the first parse call on each validator.
+   * @default false
+   */
+  lazy?: boolean | undefined;
 }
 
 const TS_OUTPUT_RE = /\.[cm]?tsx?$/;
@@ -32,8 +45,70 @@ export function isTypeScriptOutput(outputPath: string): boolean {
   return TS_OUTPUT_RE.test(outputPath);
 }
 
+function zodSchemaExpr(
+  exportName: string,
+  exportKind: SchemaExportKind,
+  typescript: boolean,
+): string {
+  if (exportKind === "plain") return `__src_${exportName}`;
+  const srcRef = typescript ? `(__src_${exportName} as any)` : `__src_${exportName}`;
+  return `${srcRef}.schema`;
+}
+
+function emitSharedSection(
+  shared: SharedBatchInfo,
+  lazy: boolean,
+  typescript: boolean,
+): { lines: string[]; hasLazyInit: boolean } {
+  const lines: string[] = [];
+  const hasPoolOrRefs = shared.pool.length > 0 || shared.refEntries.length > 0;
+  const srfExpr =
+    shared.refEntries.length > 0
+      ? `[${shared.refEntries
+          .map((r) => `${zodSchemaExpr(r.exportName, r.exportKind, typescript)}${r.accessPath}`)
+          .join(",")}]`
+      : null;
+
+  let hasLazyInit = false;
+  if (lazy && hasPoolOrRefs) {
+    hasLazyInit = true;
+    const varDecls = [
+      ...shared.pool.map((p) => p.name),
+      ...(srfExpr !== null ? ["__srf"] : []),
+      "__sInit=false",
+    ];
+    const initAssignments = [
+      ...shared.pool.map((p) => `${p.name}=${p.initExpr};`),
+      ...(srfExpr !== null ? [`__srf=${srfExpr};`] : []),
+    ];
+    lines.push(`var ${varDecls.join(",")};`);
+    lines.push(
+      `function __initShared(){if(__sInit)return;__sInit=true;${initAssignments.join("")}}`,
+    );
+  } else {
+    for (const p of shared.pool) {
+      lines.push(`var ${p.name}=${p.initExpr};`);
+    }
+    if (srfExpr !== null) {
+      lines.push(`var __srf=${srfExpr};`);
+    }
+  }
+
+  for (const line of shared.preamble) {
+    lines.push(line);
+  }
+  for (const fn of shared.slowHelpers) {
+    lines.push(fn);
+  }
+  for (const fn of shared.fastHelpers) {
+    lines.push(fn);
+  }
+
+  return { lines, hasLazyInit };
+}
+
 export function generateCompiledFileContent(
-  schemas: CompiledSchemaInfo[],
+  schemas: CompiledSchemaBatch,
   sourceRelPath: string,
   options?: EmitterOptions,
 ): string {
@@ -51,28 +126,38 @@ export function generateCompiledFileContent(
 
   const zodCompat = options?.zodCompat !== false;
   const typescript = options?.typescript !== false;
+  const lazy = options?.lazy === true;
+  const shared = schemas.shared;
 
   // A schema needs the source import when:
   //   - zodCompat: true (uses Object.create(schema))
-  //   - has refEntries (fallback schemas referenced via __rf[])
-  const schemasNeedingImport = schemas.filter((s) => zodCompat || s.refEntries.length > 0);
+  //   - has own refEntries (fallback/default schemas referenced via __rf[])
+  //   - is referenced as an anchor by shared helper refEntries (__srf[])
+  const sharedAnchorNames = new Set(shared?.refEntries.map((r) => r.exportName) ?? []);
+  const schemasNeedingImport = schemas.filter(
+    (s) => zodCompat || s.refEntries.length > 0 || sharedAnchorNames.has(s.exportName),
+  );
+
+  const sharedSection = shared ? emitSharedSection(shared, lazy, typescript) : null;
+  const sharedInitCall = sharedSection?.hasLazyInit ? "__initShared" : undefined;
 
   const exports = schemas.map((schema) => {
     const needsImport = zodCompat || schema.refEntries.length > 0;
-    const srcRef = typescript
-      ? `(__src_${schema.exportName} as any)`
-      : `__src_${schema.exportName}`;
-    const zodSchemaRef =
-      schema.exportKind === "plain" ? `__src_${schema.exportName}` : `${srcRef}.schema`;
-    const schemaExpr = needsImport ? zodSchemaRef : "";
+    const schemaExpr = needsImport
+      ? zodSchemaExpr(schema.exportName, schema.exportKind, typescript)
+      : "";
     const annotation = typescript ? `: ${exportType(schema.exportName, zodCompat)}` : "";
-    return `export const ${schema.exportName}${annotation} = ${generateIIFE(schemaExpr, schema, { zodCompat })};`;
+    return `export const ${schema.exportName}${annotation} = ${generateIIFE(schemaExpr, schema, { zodCompat, lazy, sharedInitCall })};`;
   });
 
   const importLine = [
     ...sourceImports(schemas, schemasNeedingImport, importPath, typescript),
     ...(typescript && !zodCompat ? [TYPE_HELPER_IMPORTS] : []),
   ];
+
+  const usesPfx =
+    schemas.some((s) => s.codegenResult.functionDef.includes("__pfx(")) ||
+    (shared?.slowHelpers.some((h) => h.includes("__pfx(")) ?? false);
 
   return [
     // The emitted code is untyped JavaScript; checking it under a strict
@@ -84,10 +169,12 @@ export function generateCompiledFileContent(
     "",
     ZOD_CONFIG_IMPORT,
     ZOD_MSG_DECLARATION,
-    MK_VALIDATOR_DECL,
+    lazy ? MK_VALIDATOR_LAZY_DECL : MK_VALIDATOR_DECL,
     FIN_DECL,
+    ...(usesPfx ? [PFX_DECL] : []),
     "",
     ...(importLine.length > 0 ? [...importLine, ""] : []),
+    ...(sharedSection && sharedSection.lines.length > 0 ? [...sharedSection.lines, ""] : []),
     ...exports,
     "",
   ].join("\n");
